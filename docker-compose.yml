@@ -1,0 +1,141 @@
+name: ai-doubt-solver
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Set MONGO_ROOT_PASSWORD in root .env}
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    networks: [internal]
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks: [internal]
+  # ClamAV receives files over an internal-only TCP socket. No host port is published.
+  clamav:
+    image: clamav/clamav:stable
+    restart: unless-stopped
+    volumes:
+      - clamav_data:/var/lib/clamav
+    networks: [internal]
+  ai-service:
+    build: ./ai-service
+    depends_on:
+      clamav: {condition: service_started}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      AI_SERVICE_KEY: ${AI_SERVICE_KEY:?Set AI_SERVICE_KEY in root .env}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      EMBEDDING_MODEL: text-embedding-3-small
+      MAX_DOCUMENT_PAGES: 1500
+      MAX_EXTRACTED_CHARS: 500000
+      CLAMAV_SCAN_ENABLED: "true"
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: 3310
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=4)"]
+      interval: 25s
+      timeout: 7s
+      retries: 6
+    networks: [internal]
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    environment: &api-env
+      NODE_ENV: production
+      PORT: 5000
+      MONGODB_URI: mongodb://root:${MONGO_ROOT_PASSWORD:?Set MONGO_ROOT_PASSWORD in root .env}@mongo:27017/ai_doubt_solver?authSource=admin
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in root .env}
+      AI_SERVICE_KEY: ${AI_SERVICE_KEY:?Set AI_SERVICE_KEY in root .env}
+      AI_SERVICE_URL: http://ai-service:8000
+      UPLOAD_DIR: /app/uploads
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:8080}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8080}
+      AI_DAILY_LIMIT: ${AI_DAILY_LIMIT:-20}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      LOCAL_INVITE_LINKS: ${LOCAL_INVITE_LINKS:-false}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-AI_Doubt_Solver <noreply@example.invalid>}
+      QDRANT_URL: ${QDRANT_URL:-}
+      EMBEDDINGS_ENABLED: ${EMBEDDINGS_ENABLED:-false}
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      mongo: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      ai-service: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:5000/ready',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 25s
+      timeout: 8s
+      retries: 6
+    networks: [internal]
+  worker:
+    build: ./backend
+    restart: unless-stopped
+    command: ["node", "src/workers/worker.js"]
+    environment: *api-env
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      mongo: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      ai-service: {condition: service_healthy}
+    networks: [internal]
+  bootstrap-admin:
+    profiles: [setup]
+    build: ./backend
+    command: ["node", "scripts/bootstrap-admin.js"]
+    environment:
+      <<: *api-env
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    depends_on:
+      mongo: {condition: service_healthy}
+    networks: [internal]
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      backend: {condition: service_healthy}
+    networks: [internal]
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    profiles: [semantic]
+    restart: unless-stopped
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks: [internal]
+volumes:
+  mongo_data:
+  redis_data:
+  uploads:
+  clamav_data:
+  qdrant_data:
+networks:
+  internal:
+    driver: bridge
